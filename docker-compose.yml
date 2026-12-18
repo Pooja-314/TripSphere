@@ -1,0 +1,103 @@
+# Full TripSphere stack for local development and demos: `cp .env.example .env && docker compose up --build`
+# Web http://localhost:3000 · API http://localhost:4000/docs · Search http://localhost:8000/docs · Mail http://localhost:8025
+name: tripsphere
+
+x-api-env: &api-env
+  NODE_ENV: production
+  DATABASE_URL: postgresql://${POSTGRES_USER:-trip}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-tripsphere}
+  REDIS_URL: redis://redis:6379
+  JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set JWT_ACCESS_SECRET in .env}
+  INTERNAL_API_KEY: ${INTERNAL_API_KEY:?set INTERNAL_API_KEY in .env}
+  PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:?set PAYMENT_WEBHOOK_SECRET in .env}
+  PRICING_URL: http://search:8000
+  PUBLIC_API_URL: http://api:4000
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+  SMTP_URL: ${SMTP_URL:-smtp://mailpit:1025}
+  GEOCODER: ${GEOCODER:-mock}
+  HOLD_TTL_SECONDS: ${HOLD_TTL_SECONDS:-600}
+  TRUST_PROXY: 1
+  # Local demo only: cookies over plain http. Production sets NODE_ENV=production behind HTTPS (see docker-compose.prod.yml).
+  COOKIE_INSECURE: 'true'
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-trip}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-tripsphere}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    ports: ['127.0.0.1:5432:5432'] # loopback only
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    stop_grace_period: 30s
+
+  redis:
+    image: redis:7-alpine
+    command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction']
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build: { context: ., dockerfile: apps/api/Dockerfile }
+    image: tripsphere-api:local
+    environment: *api-env
+    command: ['sh', '-c', 'npx prisma migrate deploy && if [ "$${SEED:-true}" = "true" ]; then node dist/prisma/seed.js; fi']
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: 'no'
+
+  search:
+    build: { context: services/search }
+    image: tripsphere-search:local
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-trip}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tripsphere}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+    ports: ['127.0.0.1:8000:8000']
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  api:
+    image: tripsphere-api:local
+    environment: *api-env
+    ports: ['127.0.0.1:4000:4000']
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      search: { condition: service_healthy }
+    stop_grace_period: 20s
+
+  worker:
+    image: tripsphere-api:local
+    environment: *api-env
+    command: ['node', 'dist/src/worker.js']
+    healthcheck: { disable: true }
+    depends_on:
+      api: { condition: service_healthy }
+    stop_grace_period: 30s
+
+  web:
+    build: { context: ., dockerfile: apps/web/Dockerfile }
+    image: tripsphere-web:local
+    environment:
+      API_INTERNAL_URL: http://api:4000
+      SEARCH_INTERNAL_URL: http://search:8000
+    ports: ['127.0.0.1:3000:3000']
+    depends_on:
+      api: { condition: service_healthy }
+
+  mailpit: # local SMTP catcher: emails are real SMTP, delivered nowhere outside this box
+    image: axllent/mailpit:v1.21
+    ports: ['127.0.0.1:8025:8025']
+
+volumes:
+  pgdata:
+  redisdata:
