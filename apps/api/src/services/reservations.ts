@@ -24,6 +24,7 @@ import {
   type Charge,
 } from '../integrations/payments.js';
 import { pricing, type Quote } from '../integrations/pricing.js';
+import { sendEmail } from '../integrations/email.js';
 import { enqueue } from '../queues.js';
 
 type Ctx = Pick<Request, 'id' | 'user'>;
@@ -688,7 +689,10 @@ async function notify(
 }
 
 async function flushEmails(emails: Email[]) {
-  for (const e of emails) await enqueue('email', 'send', e);
+  // Without Redis (degraded/zero-cost mode) send inline; delivery failure never affects the booking.
+  for (const e of emails)
+    if (!(await enqueue('email', 'send', e)))
+      await sendEmail(e.to, e.subject, e.text).catch((err) => logger.warn({ err }, 'inline email failed'));
 }
 
 export const isTerminal = (r: Pick<Reservation, 'status'>) =>
