@@ -1,0 +1,1671 @@
+# TripSphere Express API contract. tests/openapi.test.ts fails if a route is added without documenting it.
+openapi: 3.1.0
+info:
+  title: TripSphere Booking API
+  version: 1.0.0
+  description: 'Express REST API: auth, reservations, payments, management. Errors use
+    `{"error":{"code","message","details","requestId"}}`. Money is a string with 2 decimals (INR). Search, availability
+    and recommendations are served by the FastAPI service (its own OpenAPI at `:8000/docs`).'
+servers:
+  - url: http://localhost:4000
+paths:
+  /health:
+    get:
+      tags:
+        - System
+      summary: Liveness
+      responses:
+        "200":
+          description: OK
+  /ready:
+    get:
+      tags:
+        - System
+      summary: Readiness (database, redis, pricing service)
+      responses:
+        "200":
+          description: Ready
+        "503":
+          description: Degraded
+  /api/auth/register:
+    post:
+      tags:
+        - Auth
+      summary: Register a traveler account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - email
+                - password
+                - fullName
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                  minLength: 10
+                  description: ">=10 chars, upper, lower, digit"
+                fullName:
+                  type: string
+                phone:
+                  type: string
+      responses:
+        "201":
+          description: Created; sets httpOnly refresh cookie
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Session"
+        "400":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Email exists
+        "429":
+          description: Rate limited
+  /api/auth/login:
+    post:
+      tags:
+        - Auth
+      summary: Log in
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - email
+                - password
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+      responses:
+        "200":
+          description: Session; sets httpOnly refresh cookie
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Session"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          description: Invalid credentials
+        "429":
+          description: Rate limited
+  /api/auth/refresh:
+    post:
+      tags:
+        - Auth
+      summary: Rotate refresh token (cookie ts_refresh) and get a new access token
+      description: Single use. Reusing a rotated token revokes the entire token family.
+      responses:
+        "200":
+          description: New session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Session"
+        "401":
+          description: Missing, expired or reused token
+  /api/auth/logout:
+    post:
+      tags:
+        - Auth
+      summary: Revoke the current refresh token
+      responses:
+        "204":
+          description: Logged out
+  /api/auth/me:
+    get:
+      tags:
+        - Auth
+      summary: Current user
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: User
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "401":
+          $ref: "#/components/responses/Error"
+    patch:
+      tags:
+        - Auth
+      summary: Update profile
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: []
+              properties:
+                fullName:
+                  type: string
+                phone:
+                  type: string
+                  nullable: true
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/auth/change-password:
+    post:
+      tags:
+        - Auth
+      summary: Change password (revokes all sessions)
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - currentPassword
+                - newPassword
+              properties:
+                currentPassword:
+                  type: string
+                newPassword:
+                  type: string
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/webhooks/payments:
+    post:
+      tags:
+        - Payments
+      summary: Sandbox payment provider webhook
+      description: "HMAC-SHA256 signature in `X-Sandbox-Signature: t=<unix>,v1=<hex>` over `<t>.<raw body>`, 5-minute
+        tolerance. Duplicate event ids are acknowledged without reprocessing. Charge state is re-read from the provider;
+        payload status is never trusted."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Received (duplicate flag set on replays)
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          description: Bad signature
+  /api/properties/{idOrSlug}:
+    get:
+      tags:
+        - Catalogue
+      summary: Property detail with room types and rate plans
+      parameters:
+        - name: idOrSlug
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Property
+        "404":
+          description: Not found
+  /api/room-types/{id}/calendar:
+    get:
+      tags:
+        - Catalogue
+      summary: Availability calendar for a room type
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: days
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 90
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+  /api/holds:
+    post:
+      tags:
+        - Reservations
+      summary: Create an expiring inventory hold
+      description: "Roles: any authenticated. Prices via the FastAPI pricing engine, then locks inventory rows (date order)
+        and allocates atomically. Max 5 active holds per user."
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HoldRequest"
+      responses:
+        "201":
+          description: Hold
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Hold"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Sold out / not sellable
+        "422":
+          description: Cannot be priced (e.g. over capacity)
+        "429":
+          description: Too many active holds
+        "503":
+          description: Pricing service unavailable (fails closed)
+  /api/holds/{id}:
+    get:
+      tags:
+        - Reservations
+      summary: Get own hold
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: Hold
+        "401":
+          $ref: "#/components/responses/Error"
+        "403":
+          description: Not owner
+        "404":
+          description: Not found
+    delete:
+      tags:
+        - Reservations
+      summary: Release own hold
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: Released
+        "401":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Not active or in checkout
+  /api/bookings:
+    post:
+      tags:
+        - Reservations
+      summary: Create a reservation from an active hold
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - holdId
+                - guestName
+                - guestEmail
+              properties:
+                holdId:
+                  type: string
+                  format: uuid
+                guestName:
+                  type: string
+                guestEmail:
+                  type: string
+                  format: email
+                guestPhone:
+                  type: string
+                specialRequests:
+                  type: string
+                  maxLength: 500
+      responses:
+        "201":
+          description: Reservation (PENDING_PAYMENT)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Reservation"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Hold expired or already used
+    get:
+      tags:
+        - Reservations
+      summary: List own reservations
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/ReservationStatus"
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/bookings/{id}:
+    get:
+      tags:
+        - Reservations
+      summary: Reservation detail
+      description: "Roles: owner, own property manager, support, admin."
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: Reservation
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          description: Not found or not permitted
+  /api/bookings/{id}/pay:
+    post:
+      tags:
+        - Payments
+      summary: Pay with a sandbox test token
+      description: "Tokens: tok_success, tok_declined, tok_insufficient_funds, tok_timeout. No card data is accepted."
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/IdempotencyKey"
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - paymentToken
+              properties:
+                paymentToken:
+                  type: string
+                  enum:
+                    - tok_success
+                    - tok_declined
+                    - tok_insufficient_funds
+                    - tok_timeout
+      responses:
+        "200":
+          description: Settled (CONFIRMED or FAILED)
+        "202":
+          description: Outcome pending (provider timeout); settled by webhook/reconciler
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Invalid state, hold expired or payment in flight
+  /api/bookings/{id}/cancellation-quote:
+    post:
+      tags:
+        - Reservations
+      summary: Preview cancellation fee and refund
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/bookings/{id}/cancel:
+    post:
+      tags:
+        - Reservations
+      summary: Cancel a reservation
+      description: "Roles: owner, own property manager (full refund), support, admin."
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - reason
+              properties:
+                reason:
+                  type: string
+                  minLength: 3
+      responses:
+        "200":
+          description: Cancelled with fee/refund
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "403":
+          description: Not permitted
+        "409":
+          description: Invalid state
+  /api/bookings/{id}/itinerary.ics:
+    get:
+      tags:
+        - Reservations
+      summary: Download itinerary (iCalendar)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: text/calendar
+          content:
+            text/calendar:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Not confirmed
+  /api/notifications:
+    get:
+      tags:
+        - Notifications
+      summary: List notifications
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/notifications/read-all:
+    post:
+      tags:
+        - Notifications
+      summary: Mark all read
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/notifications/{id}/read:
+    post:
+      tags:
+        - Notifications
+      summary: Mark one read
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/me/recommendations:
+    get:
+      tags:
+        - Catalogue
+      summary: Personalised recommendations (from FastAPI)
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/manager/properties:
+    get:
+      tags:
+        - Manager
+      summary: "List managed properties (admin: all)"
+      description: "Roles: PROPERTY_MANAGER, ADMIN."
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "401":
+          $ref: "#/components/responses/Error"
+    post:
+      tags:
+        - Manager
+      summary: Create property (geocoded)
+      description: "Roles: PROPERTY_MANAGER, ADMIN."
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PropertyInput"
+      responses:
+        "201":
+          description: Created
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/manager/properties/{id}:
+    patch:
+      tags:
+        - Manager
+      summary: Update own property
+      description: "Roles: owner manager, ADMIN."
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PropertyInput"
+      responses:
+        "200":
+          description: Updated
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "403":
+          description: Not owner
+  /api/manager/properties/{id}/room-types:
+    post:
+      tags:
+        - Manager
+      summary: Add room type and generate inventory
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - name
+                - totalRooms
+              properties:
+                name:
+                  type: string
+                totalRooms:
+                  type: integer
+                  minimum: 0
+                baseOccupancy:
+                  type: integer
+                maxOccupancy:
+                  type: integer
+                bedType:
+                  type: string
+                sizeSqm:
+                  type: integer
+                amenities:
+                  type: array
+                  items:
+                    type: string
+                inventoryDays:
+                  type: integer
+                  maximum: 365
+      responses:
+        "201":
+          description: Created
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/manager/room-types/{id}:
+    patch:
+      tags:
+        - Manager
+      summary: Update room type
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/manager/room-types/{id}/inventory:
+    get:
+      tags:
+        - Manager
+      summary: Inventory for a date range
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+    put:
+      tags:
+        - Manager
+      summary: Set sellable units for a date range
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - from
+                - to
+                - totalUnits
+              properties:
+                from:
+                  type: string
+                  format: date
+                to:
+                  type: string
+                  format: date
+                totalUnits:
+                  type: integer
+                  minimum: 0
+      responses:
+        "200":
+          description: Updated/created counts
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Would go below held + booked
+  /api/manager/room-types/{id}/rate-plans:
+    post:
+      tags:
+        - Manager
+      summary: Create rate plan
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RatePlanInput"
+      responses:
+        "201":
+          description: Created
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/manager/rate-plans/{id}:
+    patch:
+      tags:
+        - Manager
+      summary: Update rate plan
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RatePlanInput"
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/manager/properties/{id}/seasonal-rates:
+    post:
+      tags:
+        - Manager
+      summary: Add seasonal multiplier
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - name
+                - startDate
+                - endDate
+                - multiplier
+              properties:
+                name:
+                  type: string
+                startDate:
+                  type: string
+                  format: date
+                endDate:
+                  type: string
+                  format: date
+                multiplier:
+                  type: string
+                  example: "1.250"
+      responses:
+        "201":
+          description: Created
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/manager/seasonal-rates/{id}:
+    delete:
+      tags:
+        - Manager
+      summary: Delete seasonal rate
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      responses:
+        "204":
+          description: Deleted
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/manager/properties/{id}/reservations:
+    get:
+      tags:
+        - Manager
+      summary: Reservations at own property
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/ReservationStatus"
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/manager/properties/{id}/analytics:
+    get:
+      tags:
+        - Manager
+      summary: Occupancy, ADR, RevPAR (FastAPI)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: days
+          in: query
+          schema:
+            type: integer
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/support/bookings:
+    get:
+      tags:
+        - Support
+      summary: Look up bookings by reference or guest email
+      description: "Roles: SUPPORT_AGENT, ADMIN."
+      parameters:
+        - name: reference
+          in: query
+          schema:
+            type: string
+        - name: email
+          in: query
+          schema:
+            type: string
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/support/bookings/{id}:
+    get:
+      tags:
+        - Support
+      summary: Booking with payments, refunds and audit trail
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/support/bookings/{id}/verify:
+    post:
+      tags:
+        - Support
+      summary: Verify caller identity against booking
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - guestEmail
+                - guestName
+              properties:
+                guestEmail:
+                  type: string
+                guestName:
+                  type: string
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/support/bookings/{id}/cancel:
+    post:
+      tags:
+        - Support
+      summary: Assisted cancellation (optional fee waiver)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - reason
+              properties:
+                reason:
+                  type: string
+                waiveFee:
+                  type: boolean
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/support/refunds:
+    get:
+      tags:
+        - Support
+      summary: Refund tracking
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum:
+              - PENDING
+              - SUCCEEDED
+              - FAILED
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/support/refunds/{id}/retry:
+    post:
+      tags:
+        - Support
+      summary: Retry a dead-lettered refund
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: Refund after retry
+        "401":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Not FAILED
+  /api/admin/users:
+    get:
+      tags:
+        - Admin
+      summary: Users
+      description: "Roles: ADMIN."
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+        - name: role
+          in: query
+          schema:
+            type: string
+        - name: take
+          in: query
+          schema:
+            type: integer
+        - name: skip
+          in: query
+          schema:
+            type: integer
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/admin/users/{id}:
+    patch:
+      tags:
+        - Admin
+      summary: Change role / activate / deactivate (revokes sessions)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: []
+              properties:
+                role:
+                  type: string
+                  enum:
+                    - TRAVELER
+                    - PROPERTY_MANAGER
+                    - SUPPORT_AGENT
+                    - ADMIN
+                isActive:
+                  type: boolean
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/admin/properties:
+    get:
+      tags:
+        - Admin
+      summary: All properties
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/admin/properties/{id}:
+    patch:
+      tags:
+        - Admin
+      summary: Activate / deactivate property
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - status
+              properties:
+                status:
+                  type: string
+                  enum:
+                    - ACTIVE
+                    - INACTIVE
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/admin/reservations:
+    get:
+      tags:
+        - Admin
+      summary: All reservations
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: take
+          in: query
+          schema:
+            type: integer
+        - name: skip
+          in: query
+          schema:
+            type: integer
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/admin/payments:
+    get:
+      tags:
+        - Admin
+      summary: Payment monitoring
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: take
+          in: query
+          schema:
+            type: integer
+        - name: skip
+          in: query
+          schema:
+            type: integer
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/admin/refunds:
+    get:
+      tags:
+        - Admin
+      summary: Refund monitoring
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: take
+          in: query
+          schema:
+            type: integer
+        - name: skip
+          in: query
+          schema:
+            type: integer
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/admin/analytics:
+    get:
+      tags:
+        - Admin
+      summary: Platform analytics
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/admin/audit-logs:
+    get:
+      tags:
+        - Admin
+      summary: Audit logs
+      parameters:
+        - name: entityType
+          in: query
+          schema:
+            type: string
+        - name: entityId
+          in: query
+          schema:
+            type: string
+        - name: action
+          in: query
+          schema:
+            type: string
+        - name: take
+          in: query
+          schema:
+            type: integer
+        - name: skip
+          in: query
+          schema:
+            type: integer
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/admin/failed-jobs:
+    get:
+      tags:
+        - Admin
+      summary: Unresolved dead-letter jobs
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/admin/integrations/supplier/sync:
+    post:
+      tags:
+        - Admin
+      summary: Sync properties from the simulated MockBeds supplier
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - managerId
+              properties:
+                managerId:
+                  type: string
+                  format: uuid
+                apiKey:
+                  type: string
+                days:
+                  type: integer
+      responses:
+        "200":
+          description: Synced
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "502":
+          description: Supplier auth failed
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 100
+      description: "Replays return the stored response with `Idempotent-Replayed: true`; reuse with a different body returns 422."
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    Error:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: object
+          required:
+            - code
+            - message
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            details: {}
+            requestId:
+              type: string
+    User:
+      type: object
+      required:
+        - id
+        - email
+        - role
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+        fullName:
+          type: string
+        phone:
+          type: string
+          nullable: true
+        role:
+          type: string
+          enum:
+            - TRAVELER
+            - PROPERTY_MANAGER
+            - SUPPORT_AGENT
+            - ADMIN
+    Session:
+      type: object
+      required:
+        - accessToken
+        - user
+      properties:
+        accessToken:
+          type: string
+          description: JWT, 15 min
+        user:
+          $ref: "#/components/schemas/User"
+    ReservationStatus:
+      type: string
+      enum:
+        - PENDING_PAYMENT
+        - CONFIRMED
+        - CANCELLED
+        - EXPIRED
+        - PAYMENT_FAILED
+    HoldRequest:
+      type: object
+      required:
+        - ratePlanId
+        - checkIn
+        - checkOut
+        - adults
+      properties:
+        ratePlanId:
+          type: string
+          format: uuid
+        checkIn:
+          type: string
+          format: date
+        checkOut:
+          type: string
+          format: date
+        adults:
+          type: integer
+          minimum: 1
+        children:
+          type: integer
+          minimum: 0
+        units:
+          type: integer
+          minimum: 1
+          maximum: 8
+    Hold:
+      type: object
+      required:
+        - id
+        - status
+        - expiresAt
+        - quote
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+            - ACTIVE
+            - CONVERTED
+            - RELEASED
+            - EXPIRED
+        expiresAt:
+          type: string
+          format: date-time
+        units:
+          type: integer
+        quote:
+          type: object
+          description: Pricing engine breakdown (lines per night, subtotal, discount_total, tax_total, total)
+    Reservation:
+      type: object
+      required:
+        - id
+        - reference
+        - status
+        - totalAmount
+      properties:
+        id:
+          type: string
+          format: uuid
+        reference:
+          type: string
+          example: TS-1A2B3C4D5E
+        status:
+          $ref: "#/components/schemas/ReservationStatus"
+        checkIn:
+          type: string
+          format: date
+        checkOut:
+          type: string
+          format: date
+        currency:
+          type: string
+          example: INR
+        subtotal:
+          type: string
+          pattern: ^\d+\.\d{2}$
+          example: "4500.00"
+        discountTotal:
+          type: string
+          pattern: ^\d+\.\d{2}$
+          example: "4500.00"
+        taxTotal:
+          type: string
+          pattern: ^\d+\.\d{2}$
+          example: "4500.00"
+        totalAmount:
+          type: string
+          pattern: ^\d+\.\d{2}$
+          example: "4500.00"
+        cancellationPolicy:
+          type: string
+          enum:
+            - FLEXIBLE
+            - MODERATE
+            - NON_REFUNDABLE
+    PropertyInput:
+      type: object
+      required:
+        - name
+        - description
+        - city
+        - country
+        - address
+        - starRating
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        city:
+          type: string
+        country:
+          type: string
+        address:
+          type: string
+        timezone:
+          type: string
+          example: Asia/Kolkata
+        starRating:
+          type: integer
+          minimum: 1
+          maximum: 5
+        amenities:
+          type: array
+          items:
+            type: string
+        images:
+          type: array
+          items:
+            type: string
+            format: uri
+        checkInTime:
+          type: string
+          example: 14:00
+        status:
+          type: string
+          enum:
+            - ACTIVE
+            - INACTIVE
+    RatePlanInput:
+      type: object
+      required:
+        - code
+        - name
+        - baseRate
+      properties:
+        code:
+          type: string
+          example: FLEX
+        name:
+          type: string
+        baseRate:
+          type: string
+          pattern: ^\d+\.\d{2}$
+          example: "4500.00"
+        extraGuestFee:
+          type: string
+          pattern: ^\d+\.\d{2}$
+          example: "4500.00"
+        discountPercent:
+          type: string
+          example: "10"
+        mealPlan:
+          type: string
+          enum:
+            - ROOM_ONLY
+            - BREAKFAST
+            - HALF_BOARD
+        cancellationPolicy:
+          type: string
+          enum:
+            - FLEXIBLE
+            - MODERATE
+            - NON_REFUNDABLE
+        isActive:
+          type: boolean
