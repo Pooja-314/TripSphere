@@ -188,11 +188,16 @@ jobs:
       - name: Secret scan (gitleaks)
         uses: gitleaks/gitleaks-action@v2
         env: { GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}' }
+      # Each scanner runs on its own (`!cancelled()`), so one failing audit never hides the others' results.
+      # Any failing scanner still fails the job; nothing is ignored or downgraded.
       - name: npm audit (production dependencies, high+)
-        run: npm ci && npm audit --omit=dev --audit-level=high
+        if: ${{ !cancelled() }}
+        run: npm audit --omit=dev --audit-level=high # reads package-lock.json; no install needed
       - name: pip-audit
+        if: ${{ !cancelled() }}
         run: pip install pip-audit && pip-audit -r services/search/requirements.txt
       - name: Trivy filesystem scan (deps, IaC, Dockerfiles)
+        if: ${{ !cancelled() }}
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
@@ -202,8 +207,9 @@ jobs:
           exit-code: '0' # findings are reported to the Security tab; gitleaks/npm/pip audits gate the build
           format: sarif
           output: trivy.sarif
-      - uses: github/codeql-action/upload-sarif@v3
-        if: always()
+      - name: Upload Trivy results to code scanning
+        if: always() && hashFiles('trivy.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
         with: { sarif_file: trivy.sarif }
 
   docker:
