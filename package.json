@@ -1,0 +1,16 @@
+{
+  "name": "tripsphere",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": ["apps/api", "apps/web"],
+  "scripts": {
+    "lint": "npm run lint -w apps/api && npm run lint -w apps/web",
+    "format:check": "prettier --check \"apps/**/*.{ts,tsx}\" --ignore-path .prettierignore",
+    "build": "npm run build -w apps/api && npm run build -w apps/web",
+    "test": "npm test -w apps/api && npm test -w apps/web"
+  },
+  "devDependencies": {
+    "prettier": "^3.3.3"
+  },
+  "engines": { "node": ">=20" }
+}

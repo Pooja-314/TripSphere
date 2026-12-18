@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.next/
+coverage/
+playwright-report/
+test-results/
+*.log
+.env
+.env.*
+!.env.example
+__pycache__/
+.pytest_cache/
+.venv/
+*.pyc
+apps/web/next-env.d.ts
+apps/web/tsconfig.tsbuildinfo
+backups/
