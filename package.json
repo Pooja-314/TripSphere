@@ -2,7 +2,10 @@
   "name": "tripsphere",
   "private": true,
   "version": "1.0.0",
-  "workspaces": ["apps/api", "apps/web"],
+  "workspaces": [
+    "apps/api",
+    "apps/web"
+  ],
   "scripts": {
     "lint": "npm run lint -w apps/api && npm run lint -w apps/web",
     "format:check": "prettier --check \"apps/**/*.{ts,tsx}\" --ignore-path .prettierignore",
@@ -12,5 +15,11 @@
   "devDependencies": {
     "prettier": "^3.3.3"
   },
-  "engines": { "node": ">=20" }
+  "engines": {
+    "node": ">=20"
+  },
+  "overrides": {
+    "deepmerge-ts": "8.0.2",
+    "effect": "3.22.6"
+  }
 }
