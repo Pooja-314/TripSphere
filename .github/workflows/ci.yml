@@ -1,0 +1,237 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '22'
+  PYTHON_VERSION: '3.13'
+  DATABASE_URL: postgresql://trip:trip@localhost:5432/tripsphere_test
+  TEST_DATABASE_URL: postgresql://trip:trip@localhost:5432/tripsphere_test
+
+jobs:
+  lint:
+    name: Lint & format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '${{ env.NODE_VERSION }}', cache: npm }
+      - uses: actions/setup-python@v5
+        with: { python-version: '${{ env.PYTHON_VERSION }}', cache: pip, cache-dependency-path: services/search/requirements-dev.txt }
+      - run: npm ci
+      - run: npx prisma generate
+        working-directory: apps/api
+      - run: npm run format:check
+      - run: npm run lint
+      - run: pip install -r services/search/requirements-dev.txt
+      - run: ruff check services/search && ruff format --check services/search
+      - name: Validate docker compose files
+        run: |
+          cp .env.example .env
+          docker compose config -q
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml config -q
+
+  python:
+    name: FastAPI unit & integration (pytest + HTTPX)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_USER: trip, POSTGRES_PASSWORD: trip, POSTGRES_DB: tripsphere_test }
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '${{ env.NODE_VERSION }}', cache: npm }
+      - uses: actions/setup-python@v5
+        with: { python-version: '${{ env.PYTHON_VERSION }}', cache: pip, cache-dependency-path: services/search/requirements-dev.txt }
+      - run: npm ci -w apps/api
+      - run: npx prisma migrate deploy
+        working-directory: apps/api
+      - run: pip install -r services/search/requirements-dev.txt
+      - run: pytest -q --junitxml=pytest-report.xml
+        working-directory: services/search
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: pytest-report, path: services/search/pytest-report.xml }
+
+  api:
+    name: API unit, integration & concurrency (Vitest + Supertest, real PostgreSQL)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_USER: trip, POSTGRES_PASSWORD: trip, POSTGRES_DB: tripsphere_test }
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '${{ env.NODE_VERSION }}', cache: npm }
+      - uses: actions/setup-python@v5
+        with: { python-version: '${{ env.PYTHON_VERSION }}', cache: pip, cache-dependency-path: services/search/requirements.txt }
+      - run: pip install -r services/search/requirements.txt # the real pricing service is started by the test setup
+      - run: npm ci -w apps/api
+      - name: Generate client & apply migrations
+        working-directory: apps/api
+        run: npx prisma generate && npx prisma migrate deploy
+      - name: Schema drift check (migrations == schema.prisma)
+        working-directory: apps/api
+        run: |
+          psql postgresql://trip:trip@localhost:5432/postgres -c 'CREATE DATABASE shadow'
+          npx prisma migrate diff --from-migrations prisma/migrations --to-schema-datamodel prisma/schema.prisma \
+            --shadow-database-url postgresql://trip:trip@localhost:5432/shadow --exit-code
+      - name: Build
+        run: npm run build -w apps/api
+      - name: Concurrency & incident simulation tests
+        working-directory: apps/api
+        run: npx vitest run tests/consistency.test.ts tests/incidents.test.ts
+      - name: Auth, RBAC, booking, role and contract tests
+        working-directory: apps/api
+        run: npx vitest run tests/auth.test.ts tests/bookings.test.ts tests/roles.test.ts tests/openapi.test.ts --reporter=default --reporter=junit --outputFile=vitest-report.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: vitest-report, path: apps/api/vitest-report.xml }
+
+  web:
+    name: Frontend tests & build (Vitest + RTL)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '${{ env.NODE_VERSION }}', cache: npm }
+      - run: npm ci -w apps/web
+      - run: npm test -w apps/web
+      - run: npm run build -w apps/web
+        env: { NEXT_TELEMETRY_DISABLED: '1' }
+
+  e2e:
+    name: End-to-end (Playwright, full stack)
+    needs: [api, web, python]
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_USER: trip, POSTGRES_PASSWORD: trip, POSTGRES_DB: tripsphere }
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+    env:
+      DATABASE_URL: postgresql://trip:trip@localhost:5432/tripsphere
+      REDIS_URL: redis://localhost:6379
+      JWT_ACCESS_SECRET: ci-only-secret-ci-only-secret-ci-only-secret-01
+      INTERNAL_API_KEY: ci-only-internal-key-01
+      PAYMENT_WEBHOOK_SECRET: ci-only-webhook-secret-01
+      PRICING_URL: http://localhost:8000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '${{ env.NODE_VERSION }}', cache: npm }
+      - uses: actions/setup-python@v5
+        with: { python-version: '${{ env.PYTHON_VERSION }}', cache: pip, cache-dependency-path: services/search/requirements.txt }
+      - run: npm ci
+      - run: pip install -r services/search/requirements.txt
+      - name: Migrate & seed
+        working-directory: apps/api
+        run: npx prisma generate && npx prisma migrate deploy && npm run db:seed
+      - run: npm run build -w apps/api && npm run build -w apps/web
+        env: { NEXT_TELEMETRY_DISABLED: '1' }
+      - name: Start stack
+        run: |
+          (cd services/search && nohup uvicorn app.main:app --port 8000 > /tmp/search.log 2>&1 &)
+          (cd apps/api && nohup node dist/src/server.js > /tmp/api.log 2>&1 &)
+          (cd apps/api && nohup node dist/src/worker.js > /tmp/worker.log 2>&1 &)
+          (cd apps/web && nohup npx next start -p 3000 > /tmp/web.log 2>&1 &)
+          for url in http://localhost:8000/health http://localhost:4000/ready http://localhost:3000/; do
+            for i in $(seq 1 60); do curl -sf "$url" > /dev/null && break; sleep 1; done
+          done
+          curl -sf http://localhost:4000/ready
+      - run: npx playwright install --with-deps chromium
+        working-directory: apps/web
+      - run: npx playwright test
+        working-directory: apps/web
+      - if: always()
+        run: tail -n 100 /tmp/api.log /tmp/worker.log /tmp/search.log /tmp/web.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: playwright-report, path: apps/web/playwright-report }
+
+  security:
+    name: Security scanning
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: '${{ env.NODE_VERSION }}', cache: npm }
+      - uses: actions/setup-python@v5
+        with: { python-version: '${{ env.PYTHON_VERSION }}' }
+      - name: Secret scan (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env: { GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}' }
+      - name: npm audit (production dependencies, high+)
+        run: npm ci && npm audit --omit=dev --audit-level=high
+      - name: pip-audit
+        run: pip install pip-audit && pip-audit -r services/search/requirements.txt
+      - name: Trivy filesystem scan (deps, IaC, Dockerfiles)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scanners: vuln,secret,misconfig
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '0' # findings are reported to the Security tab; gitleaks/npm/pip audits gate the build
+          format: sarif
+          output: trivy.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with: { sarif_file: trivy.sarif }
+
+  docker:
+    name: Docker image builds
+    needs: [lint]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { name: api, context: ., file: apps/api/Dockerfile }
+          - { name: web, context: ., file: apps/web/Dockerfile }
+          - { name: search, context: services/search, file: services/search/Dockerfile }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          push: false
+          load: true
+          tags: tripsphere-${{ matrix.name }}:ci
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+      - name: Smoke-run image
+        run: |
+          case "${{ matrix.name }}" in
+            api) docker run --rm --entrypoint node tripsphere-api:ci -e "require('fs').statSync('dist/src/server.js'); console.log('api image ok')";;
+            web) docker run --rm --entrypoint node tripsphere-web:ci -e "require('fs').statSync('apps/web/server.js'); console.log('web image ok')";;
+            search) docker run --rm tripsphere-search:ci python -c "import app.pricing; print('search image ok')";;
+          esac

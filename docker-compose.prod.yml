@@ -1,0 +1,33 @@
+# Production overlay: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+# Put a TLS-terminating reverse proxy (Caddy/Nginx, see docs/DEPLOYMENT.md) in front of `web` and `api`.
+services:
+  postgres:
+    ports: !reset []
+    restart: always
+  redis:
+    restart: always
+  migrate:
+    environment:
+      SEED: 'false'
+      COOKIE_INSECURE: 'false'
+  search:
+    ports: !reset []
+    restart: always
+    deploy: { resources: { limits: { memory: 384m } } }
+  api:
+    restart: always
+    environment:
+      COOKIE_INSECURE: 'false'
+      SMTP_URL: ${SMTP_URL:-}
+    deploy: { resources: { limits: { memory: 384m } } }
+  worker:
+    restart: always
+    environment:
+      COOKIE_INSECURE: 'false'
+      SMTP_URL: ${SMTP_URL:-}
+    deploy: { resources: { limits: { memory: 256m } } }
+  web:
+    restart: always
+    deploy: { resources: { limits: { memory: 384m } } }
+  mailpit:
+    profiles: ['dev-only']
