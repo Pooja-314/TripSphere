@@ -37,5 +37,8 @@
 | Denial of service / inventory hoarding | rate limits, JSON size limits, max 5 active holds/user, 10-min TTL |
 | Elevation of privilege | role only changeable by admins (not self), strict Zod objects, per-resource checks |
 
+## Dependency vulnerabilities
+npm audit, pip-audit, Trivy and gitleaks run on every push. The December 2026 remediation (Prisma transitive deps, Zod, Vitest) is documented in [SECURITY_REMEDIATION.md](SECURITY_REMEDIATION.md).
+
 ## Reporting
 Synthetic project: report issues privately to the repository owner. No real customer data is processed.

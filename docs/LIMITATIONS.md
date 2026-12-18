@@ -11,9 +11,9 @@
 | Worker (BullMQ) | **Verified locally** | webhook delivery, emails, schedulers observed in logs |
 | Degraded mode without Redis | **Verified locally** | |
 | Backup & restore | **Verified locally** | see BACKUP_RESTORE.md |
-| Docker images / `docker compose up` | **Not verified here** | Docker Hub is blocked in this sandbox, so base images could not be pulled. Compose files validated with `docker compose config`; Dockerfiles follow the same build steps that were verified natively. CI `docker` job builds and smoke-runs all three images. |
-| GitHub Actions | **Not run** | Workflows are schema-validated, but the push to GitHub was rejected (`403`: Claude GitHub App not installed for `Pooja-314/tripsphere`). First real run will happen when you push. |
-| Push to GitHub | **Blocked** | See final report; a git bundle with full history is provided for you to push. |
+| Docker images | **Verified in GitHub Actions** | All three image builds pass in the CI `docker` job (Docker Hub is unreachable from the original build sandbox). |
+| GitHub Actions | **Running** | Lint, tests, concurrency, E2E and Docker jobs pass; the security job was fixed in December 2026, see [SECURITY_REMEDIATION.md](SECURITY_REMEDIATION.md). |
+| Push to GitHub | **Done** | Repository published at github.com/Pooja-314/TripSphere. |
 | Branch protection / environments | **Not configured** | Recommendations in CI_CD.md. |
 | Deployment | **Not performed (by design)** | DEPLOYMENT.md. |
 
