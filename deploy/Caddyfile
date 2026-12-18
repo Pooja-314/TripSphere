@@ -1,0 +1,14 @@
+# TLS-terminating reverse proxy for a self-hosted deployment (automatic Let's Encrypt certificates).
+# Usage: docker run -d --network tripsphere_default -p 80:80 -p 443:443 -v $PWD/deploy/Caddyfile:/etc/caddy/Caddyfile caddy:2
+{$DOMAIN:tripsphere.example.com} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+	# Swagger and health are public; /metrics stays internal.
+	@api path /docs* /openapi.json
+	reverse_proxy @api api:4000
+	respond /metrics 404
+	reverse_proxy web:3000
+}
