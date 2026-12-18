@@ -1,0 +1,4 @@
+# Reservation consistency and payments need an extra pair of eyes.
+*                                        @Pooja-314
+/apps/api/src/services/reservations.ts   @Pooja-314
+/apps/api/prisma/                        @Pooja-314
