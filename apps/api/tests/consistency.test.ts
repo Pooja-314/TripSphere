@@ -34,7 +34,7 @@ describe('concurrent inventory allocation', () => {
     const [ra, rb, rc] = await Promise.all([
       hold(a, h.ratePlan.id, day(10), day(13)), // nights 10,11,12
       hold(b, h.ratePlan.id, day(12), day(14)), // overlaps night 12
-      hold(c, h.ratePlan.id, day(13), day(15)), // adjacent: no overlap with a
+      hold(c, h.ratePlan.id, day(14), day(16)), // adjacent to b: shares no night with a or b
     ]);
     expect(rc.status).toBe(201);
     expect([ra.status, rb.status].sort()).toEqual([201, 409]);
@@ -336,6 +336,86 @@ describe('payment failure and cancellation', () => {
     expect(rs.filter((r) => r.status === 200)).toHaveLength(1);
     expect(sum(await inventory(h.roomType.id), 'bookedUnits')).toBe(0);
     expect(await prisma.refund.count({ where: { reservationId: b.id } })).toBe(1);
+    await assertInvariant(h.roomType.id);
+  });
+});
+
+describe('concurrent payment requests for one reservation', () => {
+  const settledCharges = async (reservationId: string) => {
+    const payments = await prisma.payment.findMany({ where: { reservationId } });
+    const charges = await prisma.sandboxCharge.findMany({
+      where: { idempotencyKey: { in: payments.map((p) => p.id) } },
+    });
+    return { payments, charges };
+  };
+
+  it('10 simultaneous requests with different idempotency keys charge exactly once', async () => {
+    const h = await hotel({ rooms: 1 });
+    const t = await user();
+    const b = await booking(t, h.ratePlan.id);
+    const rs = await Promise.all(Array.from({ length: 10 }, () => pay(t, b.id)));
+
+    const { payments, charges } = await settledCharges(b.id);
+    expect(charges).toHaveLength(1); // the provider was asked once: nothing to refund later
+    expect(payments.map((p) => p.status)).toEqual(['SUCCEEDED']);
+    expect(rs.filter((r) => r.status === 200)).toHaveLength(1);
+    for (const r of rs.filter((r) => r.status !== 200)) {
+      expect(r.status).toBe(409);
+      expect(['PAYMENT_IN_PROGRESS', 'INVALID_STATE']).toContain(r.body.error.code);
+    }
+    const r = await prisma.reservation.findUniqueOrThrow({ where: { id: b.id } });
+    expect(r.status).toBe('CONFIRMED');
+    expect(sum(await inventory(h.roomType.id), 'bookedUnits')).toBe(2);
+    await assertInvariant(h.roomType.id);
+  });
+
+  it('a declined payment can be retried, and concurrent retries still charge once', async () => {
+    const h = await hotel({ rooms: 1 });
+    const t = await user();
+    const b = await booking(t, h.ratePlan.id);
+    await pay(t, b.id, 'tok_declined');
+    await Promise.all(Array.from({ length: 5 }, () => pay(t, b.id)));
+    const { payments, charges } = await settledCharges(b.id);
+    expect(payments.map((p) => p.status).sort()).toEqual(['FAILED', 'SUCCEEDED']);
+    expect(charges.filter((c) => c.status === 'succeeded')).toHaveLength(1);
+  });
+
+  it('a retry after a lost provider response does not charge again', async () => {
+    const h = await hotel({ rooms: 1 });
+    const t = await user();
+    const b = await booking(t, h.ratePlan.id);
+    await pay(t, b.id, 'tok_timeout');
+    const retry = await pay(t, b.id);
+    expect(retry.status).toBe(409);
+    expect(retry.body.error.code).toBe('PAYMENT_IN_PROGRESS');
+    const { payments, charges } = await settledCharges(b.id);
+    expect(charges).toHaveLength(1);
+    await settlePayment(payments[0]!.id); // what the webhook or the reconciler does
+    expect((await prisma.reservation.findUniqueOrThrow({ where: { id: b.id } })).status).toBe('CONFIRMED');
+  });
+
+  it('the database itself refuses a second pending payment', async () => {
+    const h = await hotel({ rooms: 1 });
+    const t = await user();
+    const b = await booking(t, h.ratePlan.id);
+    const row = { reservationId: b.id, provider: 'sandbox', amount: b.totalAmount, currency: 'INR' };
+    await prisma.payment.create({ data: row });
+    await expect(prisma.payment.create({ data: row })).rejects.toMatchObject({ code: 'P2002' });
+  });
+});
+
+describe('last room', () => {
+  it('8 users racing for the last room: one hold, one confirmed booking, no oversell', async () => {
+    const h = await hotel({ rooms: 1 });
+    const users = await Promise.all(Array.from({ length: 8 }, () => user()));
+    const rs = await Promise.all(users.map((u) => hold(u, h.ratePlan.id)));
+    const winners = rs.filter((r) => r.status === 201);
+    expect(winners).toHaveLength(1);
+    for (const r of rs.filter((r) => r.status !== 201)) {
+      expect(r.status).toBe(409);
+      expect(['SOLD_OUT', 'NOT_AVAILABLE']).toContain(r.body.error.code);
+    }
+    expect(await prisma.inventoryHold.count({ where: { roomTypeId: h.roomType.id } })).toBe(1);
     await assertInvariant(h.roomType.id);
   });
 });

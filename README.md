@@ -2,15 +2,15 @@
 
 TripSphere is one integrated travel platform for four roles — **Traveler, Property Manager, Booking Support Agent and Platform Administrator**. Its core guarantee is that **room inventory can never be oversold**: not under concurrent checkouts, payment failures, duplicate webhooks or expired holds.
 
-| Layer | Technology |
-|---|---|
-| Frontend | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS 4, TanStack Query 5, Zod |
-| Booking API | Node.js 22, Express 5, modular REST, Prisma 6 (Rust-free client + `@prisma/adapter-pg`) |
-| Search & pricing | Python 3.13, FastAPI, Pydantic 2, psycopg 3 (read-only) |
-| Data | PostgreSQL 16 (transactions, row locks, CHECK constraints, partial unique indexes) |
-| Jobs | Redis 7 + BullMQ (emails, refunds, webhook delivery, hold-expiry sweeps) |
-| Testing | Vitest, Supertest, React Testing Library, Pytest + HTTPX, Playwright |
-| Delivery | Docker, Docker Compose, GitHub Actions (CI, CodeQL, approval-gated release) |
+| Layer            | Technology                                                                              |
+| ---------------- | --------------------------------------------------------------------------------------- |
+| Frontend         | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS 4, TanStack Query 5, Zod    |
+| Booking API      | Node.js 22, Express 5, modular REST, Prisma 6 (Rust-free client + `@prisma/adapter-pg`) |
+| Search & pricing | Python 3.13, FastAPI, Pydantic 2, psycopg 3 (read-only)                                 |
+| Data             | PostgreSQL 16 (transactions, row locks, CHECK constraints, partial unique indexes)      |
+| Jobs             | Redis 7 + BullMQ (emails, refunds, webhook delivery, hold-expiry sweeps)                |
+| Testing          | Vitest, Supertest, React Testing Library, Pytest + HTTPX, Playwright                    |
+| Delivery         | Docker, Docker Compose, GitHub Actions (CI, CodeQL, approval-gated release)             |
 
 ```mermaid
 flowchart LR
@@ -27,6 +27,20 @@ flowchart LR
   K -->|SMTP| M[Mailpit / SMTP]
 ```
 
+## Problem
+
+Hotel booking fails in expensive ways: two guests get the last room, a slow payment is charged twice, or a room stays blocked after checkout is abandoned. TripSphere is built around making those outcomes impossible.
+
+## Key features
+
+- Search, pricing and availability with time zones and seasonal rates
+- Room holds that expire and return the room
+- Checkout that charges once, however often the button is pressed
+- Cancellation policies, automatic refunds and retries
+- Separate workspaces for travellers, hotel managers, support and administrators
+
+**Demonstration video:** not published yet. The recording script is in [docs/demo-script.md](docs/demo-script.md); add the YouTube link here after uploading.
+
 ## Quick start (Docker, zero cost, fully local)
 
 ```bash
@@ -34,12 +48,12 @@ cp .env.example .env              # placeholders work locally; replace for anyth
 docker compose up --build
 ```
 
-| URL | What |
-|---|---|
-| http://localhost:3000 | Web app |
-| http://localhost:4000/docs | Swagger UI (Express API, OpenAPI 3.1) |
-| http://localhost:8000/docs | FastAPI search & pricing docs |
-| http://localhost:8025 | Mailpit (every email the platform sends) |
+| URL                        | What                                     |
+| -------------------------- | ---------------------------------------- |
+| http://localhost:3000      | Web app                                  |
+| http://localhost:4000/docs | Swagger UI (Express API, OpenAPI 3.1)    |
+| http://localhost:8000/docs | FastAPI search & pricing docs            |
+| http://localhost:8025      | Mailpit (every email the platform sends) |
 
 Synthetic demo accounts (password `TripSphere#2026`): `traveler@`, `traveler2@`, `manager@`, `manager2@`, `support@`, `admin@` — all `@tripsphere.test`.
 
@@ -63,7 +77,7 @@ Networks that block `binaries.prisma.sh` can use `npm run db:migrate:offline` (a
 ## Tests
 
 ```bash
-npm test -w apps/api           # 55 tests: concurrency, incidents, auth/RBAC, bookings, roles, API contract (real PostgreSQL + real FastAPI)
+npm test -w apps/api           # 60 tests: concurrency, incidents, auth/RBAC, bookings, roles, API contract (real PostgreSQL + real FastAPI)
 npm test -w apps/web           # 8 component/client tests (React Testing Library)
 cd services/search && pytest   # 31 tests: Decimal pricing, timezone boundaries, search/ranking via HTTPX
 cd apps/web && npx playwright test   # 7 end-to-end journeys against the running stack (desktop + mobile)
@@ -89,3 +103,31 @@ submission/         The two submission PDFs
 ## Data and safety notes
 
 All data is synthetic. Payments, the hotel-supplier feed and (by default) geocoding are **simulated** adapters; email is real SMTP into a local Mailpit catcher. See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
+
+## Concurrency demonstration
+
+```bash
+npm test -w apps/api -- consistency -t "concurrent payment|last room"
+```
+
+| Situation                                        | Guarantee                                                                             |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| Ten payment requests at once for one reservation | One provider charge. The others get `409 PAYMENT_IN_PROGRESS` or `409 INVALID_STATE`. |
+| Eight travellers, one room                       | One hold. The others get `409 SOLD_OUT`.                                              |
+| Retry after a declined card                      | Allowed, and still charged once                                                       |
+
+Two layers protect payments: the reservation row is locked while a payment is created, and the partial unique index `payments_one_pending_per_reservation` rejects a second open payment even if code skips the lock.
+
+## What is simulated
+
+| Area                           | Status                   | What it really does                                                                                                 |
+| ------------------------------ | ------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| Inventory, holds, reservations | Real                     | Row locks plus a database constraint against overselling                                                            |
+| Payments                       | **Simulated**            | Sandbox provider that behaves like a real one: idempotent charges, signed webhooks, lost responses. No money moves. |
+| Hotel supplier feed            | **Simulated**            | Mock partner API                                                                                                    |
+| Geocoding                      | **Simulated** by default | OpenStreetMap can be switched on                                                                                    |
+| Email                          | Real SMTP, local         | Mailpit catches every message                                                                                       |
+
+## Limitations
+
+See [docs/LIMITATIONS.md](docs/LIMITATIONS.md). In addition: if the provider's response is lost and it never recorded the charge, the traveller cannot retry until the hold expires. Blocking is deliberate, because guessing could charge twice.
